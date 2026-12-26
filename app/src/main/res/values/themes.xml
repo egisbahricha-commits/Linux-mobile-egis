@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PmosLoader" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/emerald_primary</item>
+        <item name="colorOnPrimary">@color/emerald_on_primary</item>
+        <item name="colorPrimaryContainer">@color/emerald_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/emerald_on_primary_container</item>
+        <item name="colorSecondary">@color/emerald_secondary</item>
+        <item name="colorOnSecondary">@color/emerald_on_secondary</item>
+        <item name="colorSecondaryContainer">@color/emerald_secondary_container</item>
+        <item name="colorOnSecondaryContainer">@color/emerald_on_secondary_container</item>
+        <item name="colorTertiary">@color/emerald_tertiary</item>
+        <item name="colorOnTertiary">@color/emerald_on_tertiary</item>
+        <item name="android:colorBackground">@color/surface_background</item>
+        <item name="colorSurface">@color/surface_card</item>
+        <item name="colorOnSurface">@color/text_primary</item>
+        <item name="colorOnSurfaceVariant">@color/text_secondary</item>
+        <item name="colorError">@color/danger_primary</item>
+        <item name="colorErrorContainer">@color/danger_container</item>
+        <item name="colorOnErrorContainer">@color/danger_on_container</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

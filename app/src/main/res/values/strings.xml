@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">PmosLoader</string>
+    <string name="subtitle_device_target">Alpine aarch64 • PRoot Rootless • arm64-v8a</string>
+    <string name="label_container_status">Status Container</string>
+    <string name="status_uninstalled">Belum terpasang</string>
+    <string name="status_ready">Siap</string>
+    <string name="status_running">Berjalan</string>
+    <string name="status_extracting">Mengekstrak rootfs…</string>
+    <string name="btn_import_rootfs">Impor Rootfs (.tar.gz / .tar.zst)</string>
+    <string name="btn_run_proot_test">Jalankan Uji Proot</string>
+    <string name="btn_stop_process">Hentikan Proses</string>
+    <string name="btn_wipe_container">Hapus Data Container</string>
+    <string name="btn_clear_log">Bersihkan</string>
+    <string name="label_console_title">LOG CONSOLE (STDOUT / STDERR)</string>
+    <string name="console_initial_hint">[PmosLoader] Menunggu perintah…\nPilih arsip rootfs postmarketOS/Alpine (.tar.gz atau .tar.zst) atau jalankan uji PRoot jika sudah terpasang.</string>
+    <string name="cd_toggle_theme">Ubah mode terang atau gelap</string>
+    <string name="dialog_wipe_title">Hapus Data Container?</string>
+    <string name="dialog_wipe_message">Seluruh isi direktori rootfs container akan dihapus permanen untuk reset bersih. Lanjutkan?</string>
+    <string name="dialog_confirm_wipe">Hapus</string>
+    <string name="dialog_cancel">Batal</string>
+    <string name="proot_missing_warning">libproot.so tidak ditemukan di nativeLibraryDir. Pastikan binary Termux proot arm64-v8a telah disertakan sebelum build.</string>
+</resources>

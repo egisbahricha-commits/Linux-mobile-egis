@@ -1,0 +1,322 @@
+package com.egis.pmosloader.data
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.system.Os
+import com.github.luben.zstd.ZstdInputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
+import kotlin.coroutines.coroutineContext
+
+class RootfsManager(private val context: Context) {
+
+  val rootfsDir: File
+    get() = File(context.filesDir, ROOTFS_DIR_NAME)
+
+  fun checkRootfsInstalled(): Boolean {
+    val root = rootfsDir
+    if (!root.exists() || !root.isDirectory) return false
+
+    val binShPath = File(root, "bin/sh").toPath()
+    val hasShell = Files.exists(binShPath, LinkOption.NOFOLLOW_LINKS)
+    val hasEtc = File(root, "etc").isDirectory
+    return hasShell && hasEtc
+  }
+
+  suspend fun wipeRootfs(): Result<Boolean> = withContext(Dispatchers.IO) {
+    runCatching {
+      val root = rootfsDir
+      if (!root.exists()) return@runCatching true
+
+      Files.walkFileTree(
+        root.toPath(),
+        object : SimpleFileVisitor<Path>() {
+          override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+            try {
+              Os.chmod(dir.toAbsolutePath().toString(), 448) // 0700 rwx------
+            } catch (_: Exception) {
+            }
+            return FileVisitResult.CONTINUE
+          }
+
+          override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+            try {
+              if (!Files.isSymbolicLink(file)) {
+                Os.chmod(file.toAbsolutePath().toString(), 384) // 0600 rw-------
+              }
+            } catch (_: Exception) {
+            }
+            Files.deleteIfExists(file)
+            return FileVisitResult.CONTINUE
+          }
+
+          override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+            Files.deleteIfExists(dir)
+            return FileVisitResult.CONTINUE
+          }
+        }
+      )
+      !root.exists()
+    }
+  }
+
+  suspend fun extractRootfs(
+    uri: Uri,
+    onProgress: suspend (String) -> Unit
+  ): Result<ExtractionSummary> = withContext(Dispatchers.IO) {
+    runCatching {
+      val displayName = resolveDisplayName(uri) ?: "rootfs-archive"
+      onProgress("[RootfsManager] Memulai impor: $displayName")
+
+      // Bersihkan container lama agar tidak ada sisa file yang korup
+      if (rootfsDir.exists()) {
+        onProgress("[RootfsManager] Membersihkan direktori rootfs lama...")
+        wipeRootfs().getOrThrow()
+      }
+
+      if (!rootfsDir.mkdirs() && !rootfsDir.isDirectory) {
+        throw IOException("Gagal membuat direktori tujuan: ${rootfsDir.absolutePath}")
+      }
+
+      val rootCanonical = rootfsDir.canonicalPath
+      val deferredHardLinks = mutableListOf<Pair<File, File>>()
+      var entryCount = 0
+      var totalBytes = 0L
+      var skippedSpecialNodes = 0
+
+      val rawStream = context.contentResolver.openInputStream(uri)
+        ?: throw IOException("Tidak dapat membuka stream dari URI SAF: $uri")
+
+      rawStream.use { source ->
+        val buffered = BufferedInputStream(source, BUFFER_SIZE)
+        val compressionType = detectCompression(buffered, displayName)
+        onProgress("[RootfsManager] Format terdeteksi: ${compressionType.label}")
+
+        val decompressedStream: InputStream = when (compressionType) {
+          CompressionType.GZIP -> GzipCompressorInputStream(buffered, true)
+          CompressionType.ZSTD -> ZstdInputStream(buffered)
+          CompressionType.TAR -> buffered
+        }
+
+        TarArchiveInputStream(decompressedStream).use { tarInput ->
+          val copyBuffer = ByteArray(BUFFER_SIZE)
+          var entry: TarArchiveEntry? = tarInput.nextEntry
+
+          while (entry != null) {
+            coroutineContext.ensureActive()
+
+            val normalizedName = entry.name.trimStart('/', '.')
+            if (normalizedName.isEmpty()) {
+              entry = tarInput.nextEntry
+              continue
+            }
+
+            val targetFile = File(rootfsDir, normalizedName)
+            val targetCanonical = targetFile.canonicalPath
+            if (
+              targetCanonical != rootCanonical &&
+                !targetCanonical.startsWith(rootCanonical + File.separator)
+            ) {
+              throw SecurityException("Path traversal terdeteksi di arsip: ${entry.name}")
+            }
+
+            when {
+              entry.isDirectory -> {
+                if (!targetFile.exists() && !targetFile.mkdirs()) {
+                  throw IOException("Gagal membuat direktori: ${targetFile.absolutePath}")
+                }
+                applyPermissions(targetFile, entry.mode, isDirectory = true)
+              }
+
+              entry.isSymbolicLink -> {
+                targetFile.parentFile?.mkdirs()
+                Files.deleteIfExists(targetFile.toPath())
+                Os.symlink(entry.linkName, targetFile.absolutePath)
+              }
+
+              entry.isLink -> {
+                val linkTargetName = entry.linkName.trimStart('/', '.')
+                val linkTargetFile = File(rootfsDir, linkTargetName)
+                if (!linkTargetFile.canonicalPath.startsWith(rootCanonical + File.separator)) {
+                  throw SecurityException("Hardlink traversal terdeteksi: ${entry.linkName}")
+                }
+                targetFile.parentFile?.mkdirs()
+                deferredHardLinks.add(linkTargetFile to targetFile)
+              }
+
+              entry.isFile -> {
+                targetFile.parentFile?.mkdirs()
+                Files.deleteIfExists(targetFile.toPath())
+                FileOutputStream(targetFile).use { out ->
+                  var bytesRead: Int
+                  while (tarInput.read(copyBuffer).also { bytesRead = it } != -1) {
+                    out.write(copyBuffer, 0, bytesRead)
+                    totalBytes += bytesRead
+                  }
+                }
+                applyPermissions(targetFile, entry.mode, isDirectory = false)
+              }
+
+              else -> {
+                // Node device (/dev/*) atau FIFO dilewati karena PRoot me-mount /dev dari host
+                skippedSpecialNodes++
+              }
+            }
+
+            entryCount++
+            if (entryCount % 400 == 0) {
+              val mb = totalBytes / (1024.0 * 1024.0)
+              onProgress(
+                "[RootfsManager] Mengekstrak $entryCount item (%.1f MB)...".format(mb)
+              )
+            }
+
+            entry = tarInput.nextEntry
+          }
+        }
+      }
+
+      // Proses hardlink setelah seluruh file reguler selesai diekstrak
+      var hardLinkCount = 0
+      for ((sourceFile, linkFile) in deferredHardLinks) {
+        coroutineContext.ensureActive()
+        if (Files.exists(sourceFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+          Files.deleteIfExists(linkFile.toPath())
+          try {
+            Os.link(sourceFile.absolutePath, linkFile.absolutePath)
+          } catch (_: Exception) {
+            sourceFile.copyTo(linkFile, overwrite = true)
+          }
+          hardLinkCount++
+        }
+      }
+
+      ensureEssentialContainerDirs()
+
+      val totalMb = totalBytes / (1024.0 * 1024.0)
+      onProgress(
+        "[RootfsManager] Selesai: $entryCount item diekstrak (%.2f MB), $hardLinkCount hardlink, $skippedSpecialNodes device node dilewati."
+          .format(totalMb)
+      )
+
+      if (!checkRootfsInstalled()) {
+        throw IOException(
+          "Ekstraksi selesai tetapi /bin/sh atau /etc tidak ditemukan. Pastikan arsip adalah rootfs Alpine/postmarketOS aarch64 yang valid."
+        )
+      }
+
+      ExtractionSummary(
+        archiveName = displayName,
+        extractedEntries = entryCount,
+        extractedBytes = totalBytes
+      )
+    }
+  }
+
+  private fun ensureEssentialContainerDirs() {
+    val rootHome = File(rootfsDir, "root")
+    if (!rootHome.exists()) rootHome.mkdirs()
+
+    val tmpDir = File(rootfsDir, "tmp")
+    if (!tmpDir.exists()) tmpDir.mkdirs()
+    try {
+      Os.chmod(tmpDir.absolutePath, 511) // 0777
+    } catch (_: Exception) {
+    }
+
+    val etcDir = File(rootfsDir, "etc")
+    if (etcDir.isDirectory) {
+      val resolvConf = File(etcDir, "resolv.conf")
+      if (!Files.exists(resolvConf.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+        resolvConf.writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+      }
+    }
+  }
+
+  private fun applyPermissions(file: File, tarMode: Int, isDirectory: Boolean) {
+    val rawPerm = tarMode and 511 // 0777
+    // Pastikan owner minimal punya rw (atau rwx untuk direktori) agar aplikasi tetap bisa mengelola/menghapus
+    val safePerm = if (isDirectory) {
+      rawPerm or 448 // u+rwx
+    } else {
+      rawPerm or 384 // u+rw
+    }
+    try {
+      Os.chmod(file.absolutePath, safePerm)
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun detectCompression(stream: BufferedInputStream, fileName: String): CompressionType {
+    stream.mark(8)
+    val header = ByteArray(6)
+    val read = stream.read(header)
+    stream.reset()
+
+    if (read >= 2 && header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte()) {
+      return CompressionType.GZIP
+    }
+    if (
+      read >= 4 &&
+        header[0] == 0x28.toByte() &&
+        header[1] == 0xB5.toByte() &&
+        header[2] == 0x2F.toByte() &&
+        header[3] == 0xFD.toByte()
+    ) {
+      return CompressionType.ZSTD
+    }
+
+    val lower = fileName.lowercase()
+    return when {
+      lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> CompressionType.GZIP
+      lower.endsWith(".tar.zst") || lower.endsWith(".tzst") || lower.endsWith(".zst") ->
+        CompressionType.ZSTD
+      else -> CompressionType.TAR
+    }
+  }
+
+  private fun resolveDisplayName(uri: Uri): String? {
+    if (uri.scheme == "file") return uri.lastPathSegment
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+      ?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (index >= 0) return cursor.getString(index)
+        }
+      }
+    return uri.lastPathSegment
+  }
+
+  private enum class CompressionType(val label: String) {
+    GZIP("GZIP (.tar.gz)"),
+    ZSTD("Zstandard (.tar.zst)"),
+    TAR("TAR tanpa kompresi")
+  }
+
+  data class ExtractionSummary(
+    val archiveName: String,
+    val extractedEntries: Int,
+    val extractedBytes: Long
+  )
+
+  companion object {
+    const val ROOTFS_DIR_NAME = "pmos-rootfs"
+    private const val BUFFER_SIZE = 64 * 1024
+  }
+}

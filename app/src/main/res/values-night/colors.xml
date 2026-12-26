@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Emerald & Obsidian Dark Palette -->
+    <color name="emerald_primary">#34D399</color>
+    <color name="emerald_on_primary">#022C22</color>
+    <color name="emerald_primary_container">#064E3B</color>
+    <color name="emerald_on_primary_container">#D1FAE5</color>
+
+    <color name="emerald_secondary">#10B981</color>
+    <color name="emerald_on_secondary">#022C22</color>
+    <color name="emerald_secondary_container">#0B2E23</color>
+    <color name="emerald_on_secondary_container">#A7F3D0</color>
+
+    <color name="emerald_tertiary">#2DD4BF</color>
+    <color name="emerald_on_tertiary">#042F2E</color>
+
+    <color name="surface_background">#06120D</color>
+    <color name="surface_background_end">#0B1F17</color>
+    <color name="surface_card">#0F241B</color>
+    <color name="glass_fill">#BF10281E</color>
+    <color name="glass_stroke">#4D34D399</color>
+    <color name="glass_glow">#2E34D399</color>
+
+    <color name="text_primary">#ECFDF5</color>
+    <color name="text_secondary">#99CBB7</color>
+    <color name="divider_subtle">#2E34D399</color>
+
+    <!-- Status Badges -->
+    <color name="status_uninstalled_bg">#451A03</color>
+    <color name="status_uninstalled_fg">#FCD34D</color>
+    <color name="status_ready_bg">#064E3B</color>
+    <color name="status_ready_fg">#6EE7B7</color>
+    <color name="status_running_bg">#065F46</color>
+    <color name="status_running_fg">#A7F3D0</color>
+
+    <!-- Danger / Stop -->
+    <color name="danger_primary">#F87171</color>
+    <color name="danger_container">#450A0A</color>
+    <color name="danger_on_container">#FECACA</color>
+
+    <!-- Console Terminal -->
+    <color name="console_bg">#040D09</color>
+    <color name="console_border">#4034D399</color>
+    <color name="console_header_bg">#081912</color>
+    <color name="console_text">#D1FAE5</color>
+    <color name="console_text_muted">#6EE7B7</color>
+</resources>
