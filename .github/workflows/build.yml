@@ -13,44 +13,101 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Check native PRoot binaries (arm64-v8a)
+      - name: Preflight check Gradle wrapper & native libraries
+        shell: bash
         run: |
+          if [ ! -f "./gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            MISSING_FILES=""
+            [ ! -f "./gradlew" ] && MISSING_FILES="${MISSING_FILES} ./gradlew"
+            [ ! -f "gradle/wrapper/gradle-wrapper.jar" ] && MISSING_FILES="${MISSING_FILES} gradle/wrapper/gradle-wrapper.jar"
+            MSG="Gradle wrapper tidak lengkap. File tidak ditemukan:${MISSING_FILES}. Pastikan gradlew dan gradle/wrapper/gradle-wrapper.jar sudah di-commit ke branch main."
+            {
+              echo "ROOT_CAUSE<<EOF"
+              echo "$MSG"
+              echo "EOF"
+            } >> "$GITHUB_ENV"
+            echo "::error::$MSG"
+            exit 1
+          fi
+
+          chmod +x ./gradlew
+
+          if [ ! -f "debug.keystore" ] && [ -f "debug.keystore.base64" ]; then
+            echo "Menyiapkan debug.keystore dari debug.keystore.base64..."
+            base64 -d debug.keystore.base64 > debug.keystore
+          fi
+
           JNILIBS_DIR="app/src/main/jniLibs/arm64-v8a"
-          if [ ! -d "$JNILIBS_DIR" ]; then
-            echo "::warning::Direktori $JNILIBS_DIR belum ditemukan. APK tetap dikompilasi tanpa binary libproot.so."
+          if [ ! -d "$JNILIBS_DIR" ] || [ -z "$(ls -A "$JNILIBS_DIR" 2>/dev/null)" ]; then
+            echo "::warning::Direktori $JNILIBS_DIR kosong atau belum ada. Proses compile APK tetap dilanjutkan tanpa binary PRoot."
           elif [ ! -f "$JNILIBS_DIR/libproot.so" ]; then
-            echo "::warning::File $JNILIBS_DIR/libproot.so belum di-upload. APK tetap dikompilasi, tetapi Uji PRoot akan gagal di perangkat sampai binary ditambahkan."
+            echo "::warning::File $JNILIBS_DIR/libproot.so belum di-upload. Proses compile APK tetap dilanjutkan."
           else
-            echo "Ditemukan binary arm64-v8a di $JNILIBS_DIR:"
+            echo "Ditemukan binary native arm64-v8a di $JNILIBS_DIR:"
             ls -lh "$JNILIBS_DIR"
           fi
 
-      - name: Grant execute permission for gradlew
-        run: |
-          if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-          fi
-
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --stacktrace --no-daemon 2>&1 | tee build.log
 
-      - name: Upload app-debug.apk artifact
-        uses: actions/upload-artifact@v4
+      - name: Auto-diagnosis build failure
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Diagnosis Kegagalan Build"
+            echo ""
+            if [ -n "${ROOT_CAUSE:-}" ]; then
+              echo "**Penyebab Utama (Preflight):**"
+              echo ""
+              echo "> ${ROOT_CAUSE}"
+              echo ""
+            fi
+
+            if [ -f "build.log" ]; then
+              echo "**Ringkasan Error dari \`build.log\` (maks. 25 baris terakhir):**"
+              echo ""
+              echo '```text'
+              MATCHED_LINES="$(grep -iE 'error:|exception|failed|could not find|permission denied|sdk location|namespace|unresolved' build.log | tail -n 25 || true)"
+              if [ -n "$MATCHED_LINES" ]; then
+                printf '%s\n' "$MATCHED_LINES"
+              else
+                tail -n 25 build.log
+              fi
+              echo '```'
+            else
+              echo "**Informasi Tambahan:** File \`build.log\` belum terbuat karena kegagalan terjadi sebelum langkah build Gradle (misalnya saat checkout, setup JDK/Android SDK, atau preflight check)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "::error::Build gagal. Buka tab Summary pada workflow run ini untuk melihat Diagnosis Kegagalan Build."
+
+      - name: Upload build error log
+        if: failure()
+        uses: actions/upload-artifact@v6
         with:
-          name: pmosloader-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: build-error-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Upload PmosLoader Debug APK
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: PmosLoader-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
