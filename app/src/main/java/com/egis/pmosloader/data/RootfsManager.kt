@@ -16,12 +16,15 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
 
 class RootfsManager(private val context: Context) {
@@ -77,45 +80,90 @@ class RootfsManager(private val context: Context) {
     }
   }
 
+  suspend fun downloadAndInstallAlpine(
+    branch: String = DEFAULT_ALPINE_BRANCH,
+    onProgress: suspend (String) -> Unit
+  ): Result<ExtractionSummary> = withContext(Dispatchers.IO) {
+    runCatching {
+      val baseUrl = "$ALPINE_MIRROR_BASE/$branch/releases/aarch64"
+      val yamlUrl = "$baseUrl/latest-releases.yaml"
+      onProgress("[Alpine] Mengambil metadata rilis dari $yamlUrl ...")
+
+      val yamlText = fetchText(yamlUrl)
+      val releaseInfo = parseMinirootfsRelease(yamlText)
+        ?: throw IOException("Metadata alpine-minirootfs aarch64 tidak ditemukan di latest-releases.yaml")
+
+      val tarballUrl = "$baseUrl/${releaseInfo.fileName}"
+      val tempArchive = File(context.cacheDir, releaseInfo.fileName)
+      onProgress("[Alpine] Mengunduh ${releaseInfo.fileName} ...")
+
+      try {
+        val actualSha256 = downloadFileWithSha256(tarballUrl, tempArchive, onProgress)
+        if (releaseInfo.sha256 != null && !actualSha256.equals(releaseInfo.sha256, ignoreCase = true)) {
+          throw IOException(
+            "Verifikasi SHA-256 gagal! Expected=${releaseInfo.sha256}, Actual=$actualSha256"
+          )
+        }
+        onProgress("[Alpine] SHA-256 terverifikasi: $actualSha256")
+
+        tempArchive.inputStream().use { input ->
+          extractFromStream(input, releaseInfo.fileName, onProgress)
+        }
+      } finally {
+        tempArchive.delete()
+      }
+    }
+  }
+
   suspend fun extractRootfs(
     uri: Uri,
     onProgress: suspend (String) -> Unit
   ): Result<ExtractionSummary> = withContext(Dispatchers.IO) {
     runCatching {
       val displayName = resolveDisplayName(uri) ?: "rootfs-archive"
-      onProgress("[RootfsManager] Memulai impor: $displayName")
-
-      // Bersihkan container lama agar tidak ada sisa file yang korup
-      if (rootfsDir.exists()) {
-        onProgress("[RootfsManager] Membersihkan direktori rootfs lama...")
-        wipeRootfs().getOrThrow()
-      }
-
-      if (!rootfsDir.mkdirs() && !rootfsDir.isDirectory) {
-        throw IOException("Gagal membuat direktori tujuan: ${rootfsDir.absolutePath}")
-      }
-
-      val rootCanonical = rootfsDir.canonicalPath
-      val deferredHardLinks = mutableListOf<Pair<File, File>>()
-      var entryCount = 0
-      var totalBytes = 0L
-      var skippedSpecialNodes = 0
-
       val rawStream = context.contentResolver.openInputStream(uri)
         ?: throw IOException("Tidak dapat membuka stream dari URI SAF: $uri")
 
       rawStream.use { source ->
-        val buffered = BufferedInputStream(source, BUFFER_SIZE)
-        val compressionType = detectCompression(buffered, displayName)
-        onProgress("[RootfsManager] Format terdeteksi: ${compressionType.label}")
+        extractFromStream(source, displayName, onProgress)
+      }
+    }
+  }
 
-        val decompressedStream: InputStream = when (compressionType) {
-          CompressionType.GZIP -> GzipCompressorInputStream(buffered, true)
-          CompressionType.ZSTD -> ZstdInputStream(buffered)
-          CompressionType.TAR -> buffered
-        }
+  private suspend fun extractFromStream(
+    source: InputStream,
+    displayName: String,
+    onProgress: suspend (String) -> Unit
+  ): ExtractionSummary {
+    onProgress("[RootfsManager] Memulai impor: $displayName")
 
-        TarArchiveInputStream(decompressedStream).use { tarInput ->
+    // Bersihkan container lama agar tidak ada sisa file yang korup
+    if (rootfsDir.exists()) {
+      onProgress("[RootfsManager] Membersihkan direktori rootfs lama...")
+      wipeRootfs().getOrThrow()
+    }
+
+    if (!rootfsDir.mkdirs() && !rootfsDir.isDirectory) {
+      throw IOException("Gagal membuat direktori tujuan: ${rootfsDir.absolutePath}")
+    }
+
+    val rootCanonical = rootfsDir.canonicalPath
+    val deferredHardLinks = mutableListOf<Pair<File, File>>()
+    var entryCount = 0
+    var totalBytes = 0L
+    var skippedSpecialNodes = 0
+
+    val buffered = BufferedInputStream(source, BUFFER_SIZE)
+    val compressionType = detectCompression(buffered, displayName)
+    onProgress("[RootfsManager] Format terdeteksi: ${compressionType.label}")
+
+    val decompressedStream: InputStream = when (compressionType) {
+      CompressionType.GZIP -> GzipCompressorInputStream(buffered, true)
+      CompressionType.ZSTD -> ZstdInputStream(buffered)
+      CompressionType.TAR -> buffered
+    }
+
+    TarArchiveInputStream(decompressedStream).use { tarInput ->
           val copyBuffer = ByteArray(BUFFER_SIZE)
           var entry: TarArchiveEntry? = tarInput.nextEntry
 
@@ -191,7 +239,6 @@ class RootfsManager(private val context: Context) {
             entry = tarInput.nextEntry
           }
         }
-      }
 
       // Proses hardlink setelah seluruh file reguler selesai diekstrak
       var hardLinkCount = 0
@@ -222,13 +269,101 @@ class RootfsManager(private val context: Context) {
         )
       }
 
-      ExtractionSummary(
+      return ExtractionSummary(
         archiveName = displayName,
         extractedEntries = entryCount,
         extractedBytes = totalBytes
       )
+  }
+
+  private fun fetchText(urlString: String): String {
+    val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+      connectTimeout = 20_000
+      readTimeout = 30_000
+      setRequestProperty("User-Agent", "PmosLoader-Android/1.0")
+    }
+    try {
+      val code = conn.responseCode
+      if (code !in 200..299) {
+        throw IOException("HTTP $code saat mengakses $urlString")
+      }
+      return conn.inputStream.bufferedReader().use { it.readText() }
+    } finally {
+      conn.disconnect()
     }
   }
+
+  private suspend fun downloadFileWithSha256(
+    urlString: String,
+    destFile: File,
+    onProgress: suspend (String) -> Unit
+  ): String {
+    val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+      connectTimeout = 20_000
+      readTimeout = 60_000
+      setRequestProperty("User-Agent", "PmosLoader-Android/1.0")
+    }
+    try {
+      val code = conn.responseCode
+      if (code !in 200..299) {
+        throw IOException("HTTP $code saat mengunduh $urlString")
+      }
+      val totalLength = conn.contentLengthLong
+      val digest = MessageDigest.getInstance("SHA-256")
+      val buffer = ByteArray(BUFFER_SIZE)
+      var downloaded = 0L
+      var lastReportedMb = -1L
+
+      conn.inputStream.use { input ->
+        FileOutputStream(destFile).use { output ->
+          var read: Int
+          while (input.read(buffer).also { read = it } != -1) {
+            coroutineContext.ensureActive()
+            output.write(buffer, 0, read)
+            digest.update(buffer, 0, read)
+            downloaded += read
+            val currentMb = downloaded / (1024L * 1024L)
+            if (currentMb > lastReportedMb) {
+              lastReportedMb = currentMb
+              val progressText = if (totalLength > 0) {
+                val pct = (downloaded * 100 / totalLength).coerceIn(0, 100)
+                "[Alpine] Mengunduh: %.2f / %.2f MB (%d%%)".format(
+                  downloaded / (1024.0 * 1024.0),
+                  totalLength / (1024.0 * 1024.0),
+                  pct
+                )
+              } else {
+                "[Alpine] Mengunduh: %.2f MB".format(downloaded / (1024.0 * 1024.0))
+              }
+              onProgress(progressText)
+            }
+          }
+        }
+      }
+      return digest.digest().joinToString("") { "%02x".format(it) }
+    } finally {
+      conn.disconnect()
+    }
+  }
+
+  private fun parseMinirootfsRelease(yamlText: String): AlpineReleaseInfo? {
+    val blocks = yamlText.split(Regex("(?m)^\\s*-\\s*$"))
+    for (block in blocks) {
+      if (Regex("(?m)^\\s*flavor:\\s*alpine-minirootfs\\s*$").containsMatchIn(block)) {
+        val fileName = Regex("(?m)^\\s*file:\\s*(\\S+)\\s*$").find(block)?.groupValues?.get(1)
+        val sha256 = Regex("(?m)^\\s*sha256:\\s*([0-9a-fA-F]{64})\\s*$").find(block)?.groupValues?.get(1)
+        if (!fileName.isNullOrBlank()) {
+          return AlpineReleaseInfo(fileName = fileName, sha256 = sha256)
+        }
+      }
+    }
+    return null
+  }
+
+  private data class AlpineReleaseInfo(
+    val fileName: String,
+    val sha256: String?
+  )
 
   private fun ensureEssentialContainerDirs() {
     val rootHome = File(rootfsDir, "root")
@@ -318,6 +453,8 @@ class RootfsManager(private val context: Context) {
 
   companion object {
     const val ROOTFS_DIR_NAME = "pmos-rootfs"
+    private const val ALPINE_MIRROR_BASE = "https://dl-cdn.alpinelinux.org/alpine"
+    private const val DEFAULT_ALPINE_BRANCH = "latest-stable"
     private const val BUFFER_SIZE = 64 * 1024
   }
 }

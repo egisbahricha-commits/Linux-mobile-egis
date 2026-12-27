@@ -5,14 +5,15 @@
     <string name="status_uninstalled">Belum terpasang</string>
     <string name="status_ready">Siap</string>
     <string name="status_running">Berjalan</string>
-    <string name="status_extracting">Mengekstrak rootfs…</string>
+    <string name="status_extracting">Menyiapkan rootfs…</string>
+    <string name="btn_download_alpine">Unduh &amp; Pasang Alpine (Online)</string>
     <string name="btn_import_rootfs">Impor Rootfs (.tar.gz / .tar.zst)</string>
     <string name="btn_run_proot_test">Jalankan Uji Proot</string>
     <string name="btn_stop_process">Hentikan Proses</string>
     <string name="btn_wipe_container">Hapus Data Container</string>
     <string name="btn_clear_log">Bersihkan</string>
     <string name="label_console_title">LOG CONSOLE (STDOUT / STDERR)</string>
-    <string name="console_initial_hint">[PmosLoader] Menunggu perintah…\nPilih arsip rootfs postmarketOS/Alpine (.tar.gz atau .tar.zst) atau jalankan uji PRoot jika sudah terpasang.</string>
+    <string name="console_initial_hint">[PmosLoader] Menunggu perintah…\nTekan \"Unduh &amp; Pasang Alpine (Online)\" untuk pemasangan otomatis, atau impor arsip .tar.gz / .tar.zst dari penyimpanan.</string>
     <string name="cd_toggle_theme">Ubah mode terang atau gelap</string>
     <string name="dialog_wipe_title">Hapus Data Container?</string>
     <string name="dialog_wipe_message">Seluruh isi direktori rootfs container akan dihapus permanen untuk reset bersih. Lanjutkan?</string>

@@ -103,19 +103,12 @@ class MainActivity : AppCompatActivity() {
       toggleLightDarkTheme()
     }
 
+    binding.btnDownloadAlpine.setOnClickListener {
+      downloadAndInstallAlpine()
+    }
+
     binding.btnImportRootfs.setOnClickListener {
-      rootfsPickerLauncher.launch(
-        arrayOf(
-          "application/gzip",
-          "application/x-gzip",
-          "application/zstd",
-          "application/x-zstd",
-          "application/x-tar",
-          "application/x-compressed-tar",
-          "application/octet-stream",
-          "*/*"
-        )
-      )
+      rootfsPickerLauncher.launch(arrayOf("*/*"))
     }
 
     binding.btnRunProotTest.setOnClickListener {
@@ -141,6 +134,36 @@ class MainActivity : AppCompatActivity() {
       prootRunner.isRunning.collectLatest {
         refreshContainerUi()
       }
+    }
+  }
+
+  private fun downloadAndInstallAlpine() {
+    if (isExtracting || prootRunner.isRunning.value) {
+      appendConsoleLog("[WARN] Tunggu proses lain selesai sebelum mengunduh rootfs.")
+      return
+    }
+
+    isExtracting = true
+    refreshContainerUi()
+
+    lifecycleScope.launch {
+      val result =
+        rootfsManager.downloadAndInstallAlpine { progressMsg ->
+          runOnUiThread { appendConsoleLog(progressMsg) }
+        }
+
+      result
+        .onSuccess { summary ->
+          appendConsoleLog(
+            "[OK] Container siap: ${summary.archiveName} (${summary.extractedEntries} entri)."
+          )
+        }
+        .onFailure { error ->
+          appendConsoleLog("[ERROR] Gagal mengunduh/memasang Alpine: ${error.message}")
+        }
+
+      isExtracting = false
+      refreshContainerUi()
     }
   }
 
@@ -288,6 +311,7 @@ class MainActivity : AppCompatActivity() {
     binding.tvBinaryInfo.text = "$prootLabel  |  $rootfsLabel"
 
     binding.progressExtraction.visibility = if (isExtracting) View.VISIBLE else View.GONE
+    binding.btnDownloadAlpine.isEnabled = !isExtracting && !running
     binding.btnImportRootfs.isEnabled = !isExtracting && !running
     binding.btnRunProotTest.isEnabled = installed && !isExtracting && !running
     binding.btnStopProcess.isEnabled = running
