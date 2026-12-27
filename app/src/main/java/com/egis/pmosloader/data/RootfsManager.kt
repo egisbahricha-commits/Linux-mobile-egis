@@ -33,10 +33,11 @@ class RootfsManager(private val context: Context) {
     val root = rootfsDir
     if (!root.exists() || !root.isDirectory) return false
 
-    val binShPath = File(root, "bin/sh").toPath()
-    val hasShell = Files.exists(binShPath, LinkOption.NOFOLLOW_LINKS)
-    val hasEtc = File(root, "etc").isDirectory
-    return hasShell && hasEtc
+    val hasBin = Files.exists(File(root, "bin").toPath(), LinkOption.NOFOLLOW_LINKS)
+    val hasEtc = Files.exists(File(root, "etc").toPath(), LinkOption.NOFOLLOW_LINKS)
+    val hasLib = Files.exists(File(root, "lib").toPath(), LinkOption.NOFOLLOW_LINKS)
+    val hasShell = Files.exists(File(root, "bin/sh").toPath(), LinkOption.NOFOLLOW_LINKS)
+    return hasBin && hasEtc && hasLib && hasShell
   }
 
   suspend fun wipeRootfs(): Result<Boolean> = withContext(Dispatchers.IO) {
@@ -217,7 +218,7 @@ class RootfsManager(private val context: Context) {
 
       if (!checkRootfsInstalled()) {
         throw IOException(
-          "Ekstraksi selesai tetapi /bin/sh atau /etc tidak ditemukan. Pastikan arsip adalah rootfs Alpine/postmarketOS aarch64 yang valid."
+          "Ekstraksi selesai tetapi struktur rootfs (bin/, etc/, lib/, dan /bin/sh) tidak lengkap. Pastikan arsip adalah rootfs Alpine/postmarketOS aarch64 yang valid."
         )
       }
 

@@ -103,7 +103,8 @@ class ProotRunner(private val context: Context) {
         env["TERM"] = "xterm-256color"
         env["LANG"] = "C.UTF-8"
         env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        env["LD_LIBRARY_PATH"] = ""
+        val tallocLib = File(nativeLibDir, "libtalloc.so")
+        env["LD_LIBRARY_PATH"] = if (tallocLib.exists()) nativeLibDir.absolutePath else ""
 
         // Jika loader PRoot dari Termux tersedia, arahkan agar kompatibel dengan W^X Android modern
         val loader = File(nativeLibDir, "libproot-loader.so")

@@ -1,0 +1,147 @@
+name: Prepare Alpine Minirootfs Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      alpine_branch:
+        description: 'Branch Alpine Linux di dl-cdn.alpinelinux.org (mis. latest-stable, v3.21, edge)'
+        required: true
+        default: 'latest-stable'
+        type: string
+  schedule:
+    - cron: '0 3 * * 1'
+  release:
+    types: [published]
+
+env:
+  ALPINE_MIRROR: 'https://dl-cdn.alpinelinux.org/alpine'
+
+jobs:
+  prepare-rootfs:
+    name: Download & Verify Alpine Minirootfs (aarch64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download & verify alpine-minirootfs-aarch64
+        shell: bash
+        env:
+          ALPINE_BRANCH: ${{ inputs.alpine_branch || 'latest-stable' }}
+        run: |
+          set -euo pipefail
+          mkdir -p build-assets
+
+          python3 - <<'PYEOF'
+          import hashlib
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          mirror = os.environ["ALPINE_MIRROR"].rstrip("/")
+          branch = os.environ["ALPINE_BRANCH"].strip()
+          base_url = f"{mirror}/{branch}/releases/aarch64"
+          out_dir = "build-assets"
+
+          def fetch_text(url: str) -> str:
+              req = urllib.request.Request(url, headers={"User-Agent": "PmosLoader-CI/1.0"})
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return resp.read().decode("utf-8", errors="replace")
+
+          def download_file(url: str, dest: str) -> None:
+              req = urllib.request.Request(url, headers={"User-Agent": "PmosLoader-CI/1.0"})
+              with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as f:
+                  while True:
+                      chunk = resp.read(65536)
+                      if not chunk:
+                          break
+                      f.write(chunk)
+
+          target_file = None
+          expected_sha256 = None
+
+          # 1. Coba baca latest-releases.yaml dari mirror resmi Alpine
+          yaml_url = f"{base_url}/latest-releases.yaml"
+          try:
+              yaml_text = fetch_text(yaml_url)
+              blocks = re.split(r"(?m)^\s*-\s*$", yaml_text)
+              for block in blocks:
+                  if re.search(r"(?m)^\s*flavor:\s*alpine-minirootfs\s*$", block):
+                      m_file = re.search(r"(?m)^\s*file:\s*(\S+)\s*$", block)
+                      m_sha = re.search(r"(?m)^\s*sha256:\s*([0-9a-fA-F]{64})\s*$", block)
+                      if m_file:
+                          target_file = m_file.group(1)
+                      if m_sha:
+                          expected_sha256 = m_sha.group(1).lower()
+                      break
+          except urllib.error.URLError as e:
+              print(f"::warning::Tidak dapat membaca {yaml_url}: {e}. Mencoba fallback listing direktori.")
+
+          # 2. Fallback parsing listing HTML jika latest-releases.yaml tidak tersedia
+          if not target_file:
+              html = fetch_text(f"{base_url}/")
+              matches = sorted(set(re.findall(r'alpine-minirootfs-[^"\'<>]+-aarch64\.tar\.gz(?=["\'])', html)))
+              if not matches:
+                  print(f"::error::Tidak menemukan alpine-minirootfs-*-aarch64.tar.gz di {base_url}/", file=sys.stderr)
+                  sys.exit(1)
+              target_file = matches[-1]
+
+          tarball_url = f"{base_url}/{target_file}"
+          tarball_path = os.path.join(out_dir, target_file)
+          print(f"Mengunduh {tarball_url} ...")
+          download_file(tarball_url, tarball_path)
+
+          # 3. Ambil file .sha256 resmi jika belum didapat dari latest-releases.yaml
+          sha_file_path = os.path.join(out_dir, f"{target_file}.sha256")
+          if not expected_sha256:
+              try:
+                  sha_text = fetch_text(f"{tarball_url}.sha256").strip()
+                  m = re.match(r"^([0-9a-fA-F]{64})\b", sha_text)
+                  if m:
+                      expected_sha256 = m.group(1).lower()
+              except urllib.error.URLError:
+                  print(f"::warning::File .sha256 tidak tersedia di mirror untuk {target_file}.")
+
+          # 4. Hitung & verifikasi SHA-256
+          h = hashlib.sha256()
+          with open(tarball_path, "rb") as f:
+              for chunk in iter(lambda: f.read(65536), b""):
+                  h.update(chunk)
+          actual_sha256 = h.hexdigest().lower()
+
+          if expected_sha256:
+              if actual_sha256 != expected_sha256:
+                  print(
+                      f"::error::Verifikasi SHA-256 gagal untuk {target_file}! "
+                      f"Expected={expected_sha256}, Actual={actual_sha256}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              with open(sha_file_path, "w") as sf:
+                  sf.write(f"{actual_sha256}  {target_file}\n")
+              sha_status = f"Terverifikasi (`{actual_sha256}`)"
+          else:
+              sha_status = f"Tidak tersedia di mirror (SHA-256 lokal: `{actual_sha256}`)"
+
+          size_mb = os.path.getsize(tarball_path) / (1024 * 1024)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a") as s:
+                  s.write("## Alpine Minirootfs Asset Ready\n\n")
+                  s.write(f"- **Branch:** `{branch}`\n")
+                  s.write(f"- **File:** `{target_file}` ({size_mb:.2f} MB)\n")
+                  s.write(f"- **Sumber:** `{tarball_url}`\n")
+                  s.write(f"- **SHA-256:** {sha_status}\n")
+          PYEOF
+
+      - name: Upload alpine-minirootfs-aarch64 artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: alpine-minirootfs-aarch64
+          path: |
+            build-assets/alpine-minirootfs-*-aarch64.tar.gz
+            build-assets/alpine-minirootfs-*-aarch64.tar.gz.sha256
+          if-no-files-found: error

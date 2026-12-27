@@ -6,6 +6,13 @@ on:
       - main
   workflow_dispatch:
 
+env:
+  # Sumber resmi APT Termux (mudah diubah bila mirror/distribusi berubah)
+  TERMUX_REPO_URL: 'https://packages.termux.dev/apt/termux-main'
+  TERMUX_DIST: 'stable'
+  TERMUX_COMPONENT: 'main'
+  TERMUX_ARCH: 'aarch64'
+
 jobs:
   build:
     name: Assemble Debug APK (arm64-v8a)
@@ -24,7 +31,196 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Preflight check Gradle wrapper & native libraries
+      - name: Prepare native proot libs (arm64-v8a)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq patchelf binutils file dpkg > /dev/null
+
+          python3 - <<'PYEOF'
+          import gzip
+          import hashlib
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.error
+          import urllib.request
+
+          repo_url = os.environ["TERMUX_REPO_URL"].rstrip("/")
+          dist = os.environ["TERMUX_DIST"].strip()
+          component = os.environ["TERMUX_COMPONENT"].strip()
+          arch = os.environ["TERMUX_ARCH"].strip()
+          jni_dir = os.path.abspath("app/src/main/jniLibs/arm64-v8a")
+          os.makedirs(jni_dir, exist_ok=True)
+
+          def fail_fast(reason: str) -> None:
+              env_file = os.environ.get("GITHUB_ENV")
+              if env_file:
+                  with open(env_file, "a") as ef:
+                      ef.write("ROOT_CAUSE<<EOF\n")
+                      ef.write(reason + "\n")
+                      ef.write("EOF\n")
+              summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_file:
+                  with open(summary_file, "a") as sf:
+                      sf.write("### Gagal Menyiapkan Native Library PRoot (arm64-v8a)\n\n")
+                      sf.write(f"> {reason}\n\n")
+              print(f"::error::{reason}", file=sys.stderr)
+              sys.exit(1)
+
+          def fetch_bytes(url: str) -> bytes:
+              req = urllib.request.Request(url, headers={"User-Agent": "PmosLoader-CI/1.0"})
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  return resp.read()
+
+          # 1. Unduh indeks Packages resmi Termux (coba Packages.gz lalu Packages)
+          packages_base = f"{repo_url}/dists/{dist}/{component}/binary-{arch}"
+          packages_text = None
+          for candidate, compressed in [(f"{packages_base}/Packages.gz", True), (f"{packages_base}/Packages", False)]:
+              try:
+                  raw = fetch_bytes(candidate)
+                  packages_text = (gzip.decompress(raw) if compressed else raw).decode("utf-8", errors="replace")
+                  print(f"Indeks paket Termux berhasil diunduh dari {candidate}")
+                  break
+              except urllib.error.URLError as e:
+                  print(f"Gagal mengakses {candidate}: {e}")
+
+          if not packages_text:
+              fail_fast(f"Gagal mengunduh indeks paket Termux dari {packages_base} (periksa konektivitas atau TERMUX_REPO_URL).")
+
+          # 2. Parse blok APT Packages (ambil versi terbaru per nama paket)
+          pkg_index = {}
+          for stanza in packages_text.strip().split("\n\n"):
+              meta = {}
+              current_key = None
+              for line in stanza.splitlines():
+                  if line.startswith((" ", "\t")) and current_key:
+                      meta[current_key] = meta[current_key] + " " + line.strip()
+                  elif ":" in line:
+                      k, v = line.split(":", 1)
+                      current_key = k.strip()
+                      meta[current_key] = v.strip()
+              name = meta.get("Package")
+              if name:
+                  pkg_index[name] = meta
+
+          required_pkgs = ["proot", "libtalloc"]
+          # Tambahkan dependensi Termux lain dari 'proot' jika ada di indeks (kecuali paket non-library/android-api)
+          proot_deps = pkg_index.get("proot", {}).get("Depends", "")
+          for dep in [d.strip().split(" ")[0] for d in proot_deps.split(",") if d.strip()]:
+              if dep in pkg_index and dep not in required_pkgs and dep.startswith("lib"):
+                  required_pkgs.append(dep)
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              extract_root = os.path.join(tmpdir, "extracted")
+              os.makedirs(extract_root, exist_ok=True)
+
+              for pkg in required_pkgs:
+                  if pkg not in pkg_index:
+                      fail_fast(f"Paket '{pkg}' tidak ditemukan di indeks Termux {packages_base}.")
+                  meta = pkg_index[pkg]
+                  rel_path = meta.get("Filename")
+                  expected_sha = meta.get("SHA256", "").lower()
+                  if not rel_path:
+                      fail_fast(f"Metadata Filename untuk paket '{pkg}' kosong di indeks Termux.")
+
+                  deb_url = f"{repo_url}/{rel_path.lstrip('/')}"
+                  deb_file = os.path.join(tmpdir, os.path.basename(rel_path))
+                  print(f"Mengunduh {pkg} ({meta.get('Version', 'unknown')}) dari {deb_url} ...")
+                  try:
+                      data = fetch_bytes(deb_url)
+                  except urllib.error.URLError as e:
+                      fail_fast(f"Gagal mengunduh paket '{pkg}' dari {deb_url}: {e}")
+
+                  if expected_sha:
+                      actual_sha = hashlib.sha256(data).hexdigest().lower()
+                      if actual_sha != expected_sha:
+                          fail_fast(
+                              f"Checksum SHA-256 tidak cocok untuk {pkg}: "
+                              f"expected={expected_sha}, actual={actual_sha}"
+                          )
+
+                  with open(deb_file, "wb") as f:
+                      f.write(data)
+                  subprocess.run(["dpkg-deb", "-x", deb_file, extract_root], check=True)
+
+              termux_usr = os.path.join(extract_root, "data/data/com.termux/files/usr")
+              proot_bin = os.path.join(termux_usr, "bin/proot")
+              if not os.path.isfile(proot_bin):
+                  fail_fast("Binary bin/proot tidak ditemukan di dalam paket proot Termux.")
+
+              dest_proot = os.path.join(jni_dir, "libproot.so")
+              shutil.copy2(proot_bin, dest_proot)
+
+              loader_bin = os.path.join(termux_usr, "libexec/proot/loader")
+              if os.path.isfile(loader_bin):
+                  shutil.copy2(loader_bin, os.path.join(jni_dir, "libproot-loader.so"))
+
+              # Salin libtalloc (dan library Termux lainnya yang berakhiran .so*)
+              lib_dir = os.path.join(termux_usr, "lib")
+              talloc_found = False
+              talloc_needed_names = set()
+              if os.path.isdir(lib_dir):
+                  for entry in sorted(os.listdir(lib_dir)):
+                      full = os.path.join(lib_dir, entry)
+                      if entry.startswith("libtalloc.so") and os.path.isfile(os.path.realpath(full)):
+                          shutil.copy2(os.path.realpath(full), os.path.join(jni_dir, "libtalloc.so"))
+                          talloc_found = True
+                          talloc_needed_names.add(entry)
+                      elif entry.startswith("lib") and ".so" in entry and os.path.isfile(os.path.realpath(full)):
+                          base_so = entry.split(".so")[0] + ".so"
+                          dest_so = os.path.join(jni_dir, base_so)
+                          if not os.path.exists(dest_so):
+                              shutil.copy2(os.path.realpath(full), dest_so)
+
+              if not talloc_found:
+                  fail_fast("Shared library libtalloc.so* tidak ditemukan di paket libtalloc Termux.")
+
+              # Patch ELF agar kompatibel dengan Android PackageManager & linker64
+              dest_talloc = os.path.join(jni_dir, "libtalloc.so")
+              subprocess.run(["patchelf", "--set-soname", "libtalloc.so", dest_talloc], check=True)
+
+              needed_out = subprocess.check_output(["readelf", "-d", dest_proot], text=True)
+              for line in needed_out.splitlines():
+                  if "(NEEDED)" in line:
+                      m = re.search(r"\[([^\]]+)\]", line)
+                      if m:
+                          lib_name = m.group(1)
+                          if ".so." in lib_name:
+                              base_so = lib_name.split(".so.")[0] + ".so"
+                              if os.path.isfile(os.path.join(jni_dir, base_so)):
+                                  subprocess.run(
+                                      ["patchelf", "--replace-needed", lib_name, base_so, dest_proot],
+                                      check=True,
+                                  )
+
+              subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", dest_proot], check=True)
+
+              # Verifikasi akhir semua file di jniLibs/arm64-v8a
+              for fname in sorted(os.listdir(jni_dir)):
+                  fpath = os.path.join(jni_dir, fname)
+                  if not fname.endswith(".so"):
+                      fail_fast(f"File tidak valid di jniLibs/arm64-v8a (wajib berakhiran .so): {fname}")
+                  file_info = subprocess.check_output(["file", "-b", fpath], text=True).strip()
+                  print(f"Verified {fname}: {file_info}")
+                  if "ELF 64-bit" not in file_info or "ARM aarch64" not in file_info:
+                      fail_fast(f"Arsitektur ELF tidak sesuai untuk {fname}: {file_info}")
+
+              post_needed = subprocess.check_output(["readelf", "-d", dest_proot], text=True)
+              for line in post_needed.splitlines():
+                  if "(NEEDED)" in line:
+                      m = re.search(r"\[([^\]]+)\]", line)
+                      if m and not m.group(1).endswith(".so"):
+                          fail_fast(f"libproot.so masih memiliki dependensi berversi yang tidak didukung Android: {m.group(1)}")
+          PYEOF
+
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+
+      - name: Preflight check Gradle wrapper & signing keystore
         shell: bash
         run: |
           if [ ! -f "./gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
@@ -61,16 +257,6 @@ jobs:
             fi
           fi
 
-          JNILIBS_DIR="app/src/main/jniLibs/arm64-v8a"
-          if [ ! -d "$JNILIBS_DIR" ] || [ -z "$(ls -A "$JNILIBS_DIR" 2>/dev/null)" ]; then
-            echo "::warning::Direktori $JNILIBS_DIR kosong atau belum ada. Proses compile APK tetap dilanjutkan tanpa binary PRoot."
-          elif [ ! -f "$JNILIBS_DIR/libproot.so" ]; then
-            echo "::warning::File $JNILIBS_DIR/libproot.so belum di-upload. Proses compile APK tetap dilanjutkan."
-          else
-            echo "Ditemukan binary native arm64-v8a di $JNILIBS_DIR:"
-            ls -lh "$JNILIBS_DIR"
-          fi
-
       - name: Build Debug APK
         shell: bash
         run: |
@@ -85,7 +271,7 @@ jobs:
             echo "## Diagnosis Kegagalan Build"
             echo ""
             if [ -n "${ROOT_CAUSE:-}" ]; then
-              echo "**Penyebab Utama (Preflight):**"
+              echo "**Penyebab Utama (Preflight / Native Libs):**"
               echo ""
               echo "> ${ROOT_CAUSE}"
               echo ""
@@ -103,7 +289,7 @@ jobs:
               fi
               echo '```'
             else
-              echo "**Informasi Tambahan:** File \`build.log\` belum terbuat karena kegagalan terjadi sebelum langkah build Gradle (misalnya saat checkout, setup JDK/Android SDK, atau preflight check)."
+              echo "**Informasi Tambahan:** File \`build.log\` belum terbuat karena kegagalan terjadi sebelum langkah build Gradle (misalnya saat checkout, setup JDK/Android SDK, penyiapan native lib PRoot, atau preflight check)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 

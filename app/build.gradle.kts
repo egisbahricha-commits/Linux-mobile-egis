@@ -67,6 +67,7 @@ android {
   packaging {
     jniLibs {
       useLegacyPackaging = true
+      keepDebugSymbols += listOf("**/libproot*.so", "**/libtalloc.so")
     }
   }
 
